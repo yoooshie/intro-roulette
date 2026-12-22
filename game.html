@@ -347,6 +347,7 @@
     .player, .board li { animation: none; }
     .btn, .ans { transition: none; }
   }
+  .link-state { font-weight: 700; font-size: 0.85rem; color: var(--muted); padding: 4px 12px; border: 2px solid var(--line); border-radius: 999px; }
 </style>
 </head>
 <body>
@@ -360,6 +361,7 @@
       <span class="field-title">出題する問題</span>
       <div class="row" style="justify-content:flex-start" id="sourceChips"></div>
       <p class="msg" id="sourceMsg"></p>
+      <span class="link-state" id="linkState" style="align-self:flex-start" hidden></span>
       <ol class="q-preview" id="qPreview"></ol>
     </div>
     <div class="card field">
@@ -499,6 +501,7 @@
 
 <canvas id="confetti" aria-hidden="true"></canvas>
 
+<script src="pc-link.js"></script>
 <script>
 (function () {
   'use strict';
@@ -767,7 +770,7 @@
   H.keepOrder = store('local', ORDER_KEY) === true;
 
   function makerQuestions() {
-    var quiz = store('local', QUIZ_KEY);
+    var quiz = H.linked || store('local', QUIZ_KEY);   // questions from the linked PC come first
     if (!quiz || !Array.isArray(quiz.items)) return [];
     return quiz.items.filter(function (it) { return it && it.q && it.c && Array.isArray(it.w); }).map(function (it, i) {
       var pos = (typeof it.pos === 'number' && it.pos >= 0 && it.pos <= 3) ? it.pos : i % 4;
@@ -876,7 +879,7 @@
     H.questions.slice(0, 4).forEach(function (q) { prev.appendChild(el('li', '', q.q)); });
     if (H.questions.length > 4) prev.appendChild(el('li', 'muted', 'ほか ' + (H.questions.length - 4) + '問'));
     if (!maker.length && H.source !== 'csv') {
-      $('sourceMsg').textContent = 'このPCのクイズづくりに保存した問題はまだありません。';
+      $('sourceMsg').textContent = (window.PCLink && window.PCLink.on) ? 'クイズづくりで保存した問題が、ここに自動で届きます。' : 'このPCのクイズづくりに保存した問題はまだありません。';
     }
 
     var lc = $('limitChips');
@@ -1178,6 +1181,27 @@
     }
     renderStart();
     show('hStart');
+    startLink();
+  }
+  // Receive the saved questions from the quiz maker on another PC (only when the page has #link=...).
+  function startLink() {
+    var L = window.PCLink;
+    if (!L || !L.on) return;
+    L.init({
+      role: function () { return 'game'; },
+      onHello: function () { /* the game only listens */ },
+      onData: function (kind, data) {
+        if (kind !== 'q' || !data) return;
+        var merged = L.merge(H.linked, data);
+        if (H.linked && L.same(merged, H.linked)) return;
+        var first = !H.linked || !H.linked.items.length;
+        H.linked = merged;
+        if (H.phase !== 'start') return;
+        if (first && merged.items.length) { H.source = 'maker'; $('sourceMsg').textContent = ''; }
+        renderStart();
+      },
+      onStatus: function (s) { $('linkState').hidden = false; $('linkState').textContent = L.statusText(s); }
+    });
   }
   function showBoardOrLobby() {
     if (H.qi < 0) { openLobby(); return; }

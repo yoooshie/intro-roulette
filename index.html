@@ -524,6 +524,7 @@
     .slot.pop { animation: none; }
     .ghost, .primary, .hub { transition: none; }
   }
+  .link-state { font-weight: 700; font-size: 0.85rem; color: var(--muted); padding: 4px 12px; border: 2px solid var(--line); border-radius: 999px; }
 </style>
 
 <div class="page" id="viewRoulette">
@@ -533,6 +534,7 @@
       <h1><span class="mark">自己紹介ルーレット</span></h1>
     </div>
     <div class="tools">
+      <span class="link-state" hidden></span>
       <button type="button" class="ghost" id="soundBtn" aria-pressed="true">音：オン</button>
       <button type="button" class="ghost" id="resetBtn">最初からやり直す</button>    </div>
   </header>
@@ -605,6 +607,7 @@
       <span class="eyebrow">裏方用</span>
       <h1 class="q-h1">クイズづくり</h1>
     </div>
+    <span class="link-state" hidden></span>
   </header>
   <p class="q-note" id="engineNote">名前と作った問題は、この端末の中だけに保存されます。</p>
 
@@ -681,6 +684,7 @@
 
 <canvas id="confetti" aria-hidden="true"></canvas>
 
+<script src="pc-link.js"></script>
 <script>
 (function () {
   'use strict';
@@ -825,6 +829,7 @@
       applySync(progress());
       if (channel) { try { channel.postMessage(progress()); } catch (e) { /* other paths still run */ } }
       pushProgress();
+      if (LINK) LINK.push('r', progress());
     }
   }
 
@@ -1194,13 +1199,93 @@
   var dW = [$('dW0'), $('dW1'), $('dW2')];
   var dT = [$('dT0'), $('dT1'), $('dT2')];
 
+  // ---------- link with other PCs (pc-link.js, only when the page has #link=...) ----------
+  var LINK = window.PCLink && window.PCLink.on ? window.PCLink : null;
+  var linkDoc = null;        // the quiz as it was last saved or received, with change times
+  var remoteAt = 0;          // time of the newest roulette state heard from another PC
+
+  function hashOf(text) {
+    var h = 5381, g = 52711;
+    for (var i = 0; i < text.length; i++) { var c = text.charCodeAt(i); h = (h * 33 ^ c) >>> 0; g = (g * 31 + c) >>> 0; }
+    return h.toString(36) + g.toString(36);
+  }
+  function bare(it) { return JSON.stringify([it.name, it.topic, it.q, it.c, it.w, it.pos]); }
+
+  // Compare with the last known copy and stamp whatever was added, changed or removed since.
+  function stampQuiz() {
+    var now = Date.now(), old = linkDoc || { items: [], gone: {}, names: {}, nameGone: {} };
+    var before = {}, here = {};
+    old.items.forEach(function (it) { before[it.id] = it; });
+    quiz.items.forEach(function (it, i) {
+      if (typeof it.pos !== 'number') it.pos = i % 4;
+      if (!it.id) { it.id = linkDoc ? 'q' + now.toString(36) + Math.random().toString(36).slice(2, 8) : 'h' + hashOf(bare(it)); }
+      if (!it.made) it.made = linkDoc ? now : i + 1;
+      var b = before[it.id];
+      if (!it.at) it.at = linkDoc ? now : 1;
+      else if (b && bare(b) !== bare(it)) it.at = Math.max(now, b.at + 1);
+      here[it.id] = true;
+    });
+    var gone = Object.assign({}, old.gone), names = Object.assign({}, old.names), nameGone = Object.assign({}, old.nameGone);
+    old.items.forEach(function (it) { if (!here[it.id]) gone[it.id] = now; });
+    Object.keys(gone).forEach(function (k) { if (now - gone[k] > 864e5) delete gone[k]; });
+    quiz.names.forEach(function (n) {
+      if (!names[n] || (nameGone[n] || 0) >= names[n]) names[n] = linkDoc ? Math.max(now, (nameGone[n] || 0) + 1) : 1;
+    });
+    Object.keys(names).forEach(function (n) {
+      if (quiz.names.indexOf(n) === -1 && (nameGone[n] || 0) < names[n]) nameGone[n] = Math.max(now, names[n]);
+    });
+    linkDoc = JSON.parse(JSON.stringify({ items: quiz.items, gone: gone, names: names, nameGone: nameGone }));
+    quiz.link = { gone: gone, names: names, nameGone: nameGone };
+  }
+  function useDoc(doc) {
+    linkDoc = JSON.parse(JSON.stringify(doc));
+    quiz.items = JSON.parse(JSON.stringify(doc.items));
+    var live = Object.keys(doc.names).filter(function (n) { return doc.names[n] > (doc.nameGone[n] || 0); });
+    quiz.names = quiz.names.filter(function (n) { return live.indexOf(n) !== -1; });
+    live.sort(function (a, b) { return doc.names[a] - doc.names[b]; }).forEach(function (n) { if (quiz.names.indexOf(n) === -1) quiz.names.push(n); });
+    if (quiz.names.indexOf(sel.name) === -1) sel.name = null;
+    quiz.link = { gone: doc.gone, names: doc.names, nameGone: doc.nameGone };
+    try { localStorage.setItem(QUIZ_KEY, JSON.stringify(quiz)); } catch (e) { /* storage is optional */ }
+  }
+  function inQuiz() { return !$('viewQuiz').hidden; }
+  function startLink() {
+    if (!LINK) return;
+    LINK.init({
+      role: function () { return inQuiz() ? 'maker' : 'roulette'; },
+      onHello: function () {
+        if (inQuiz()) LINK.push('q', linkDoc);
+        else if ((state.at || 0) >= remoteAt && state.at) LINK.push('r', progress());
+      },
+      onData: function (kind, data) {
+        if (kind === 'r' && data) {
+          var at = Number(data.at) || 0;
+          if (at < remoteAt) return;
+          if (!remoteAt) sync.at = 0;      // the other PC's wheel wins over an old one saved here
+          remoteAt = at;
+          if (inQuiz()) applySync(data);
+        } else if (kind === 'q' && data && inQuiz()) {
+          var merged = LINK.merge(linkDoc, data);
+          if (!LINK.same(merged, linkDoc)) { useDoc(merged); renderQuiz(); }
+          if (!LINK.same(merged, data)) setTimeout(function () { LINK.push('q', linkDoc); }, 200 + Math.random() * 600);
+        }
+      },
+      onStatus: function (s) {
+        document.querySelectorAll('.link-state').forEach(function (e) { e.hidden = false; e.textContent = LINK.statusText(s); });
+      }
+    });
+  }
+
   function loadQuiz() {
     try {
       var q = JSON.parse(localStorage.getItem(QUIZ_KEY) || 'null');
       if (q && Array.isArray(q.names) && Array.isArray(q.items)) quiz = q;
     } catch (e) { /* start empty */ }
+    if (quiz.link) linkDoc = JSON.parse(JSON.stringify({ items: quiz.items.filter(function (it) { return it.id; }), gone: quiz.link.gone, names: quiz.link.names, nameGone: quiz.link.nameGone }));
+    stampQuiz();
   }
   function saveQuiz() {
+    stampQuiz();
+    if (LINK) LINK.push('q', linkDoc);
     try { localStorage.setItem(QUIZ_KEY, JSON.stringify(quiz)); } catch (e) { /* storage is optional */ }
   }
 
@@ -1524,7 +1609,7 @@
     $('engineNote').textContent = (sampleFn
       ? 'ハズレはClaudeが考えます（最初の1回だけ許可を聞かれます）。'
       : 'ハズレは手持ちの候補から選びます。')
-      + '名前と作った問題は、この端末の中だけに保存されます。';
+      + (LINK ? '名前と作った問題は、連動用URLを開いたPCにも暗号化して送られます。' : '名前と作った問題は、この端末の中だけに保存されます。');
   }
 
   function generate(regen) {
@@ -1744,6 +1829,7 @@
   // The wheel may be open in another tab of this browser.
   var lastLocal = '';
   function readLocal(raw) {
+    if (remoteAt) return;      // the wheel is on another PC
     try {
       if (raw === undefined) raw = localStorage.getItem(STORE_KEY);
       if (!raw || raw === lastLocal) return;
@@ -1761,7 +1847,7 @@
   window.addEventListener('storage', function (e) {
     if (e.key === STORE_KEY && e.newValue) readLocal(e.newValue);
   });
-  if (channel) channel.onmessage = function (e) { applySync(e.data); };
+  if (channel) channel.onmessage = function (e) { if (!remoteAt) applySync(e.data); };
   // Storage events do not reach every kind of tab, so the quiz maker also re-reads the stored copy.
   setInterval(function () { if (!$('viewQuiz').hidden) readLocal(); }, 1500);
   window.addEventListener('focus', function () { readLocal(); });
@@ -1794,10 +1880,13 @@
       if (mq.addEventListener) mq.addEventListener('change', draw);
     }
     // The quiz maker has no button on the wheel screen: it opens in its own tab at #quiz.
-    setView(location.hash === '#quiz' ? 'quiz' : 'roulette');
+    function viewFromHash() { return /^#quiz(&|$)/.test(location.hash) ? 'quiz' : 'roulette'; }
+    setView(viewFromHash());
     window.addEventListener('hashchange', function () {
-      setView(location.hash === '#quiz' ? 'quiz' : 'roulette');
+      if (/link=/.test(location.hash)) { location.reload(); return; }   // a link secret is read on load
+      setView(viewFromHash());
     });
+    startLink();
     connect();
   }
 
